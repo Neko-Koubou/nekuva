@@ -5,8 +5,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import coil3.PlatformContext
 import coil3.compose.LocalPlatformContext
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
+import coil3.request.crossfade
+import coil3.request.maxBitmapSize
 import coil3.request.transformations
+import coil3.size.Precision
+import coil3.size.Size
 import org.nekosukuriputo.nekuva.core.image.mangaSourceExtra
 import org.nekosukuriputo.nekuva.parsers.model.MangaSource
 import org.nekosukuriputo.nekuva.reader.domain.CropBordersTransformation
@@ -57,13 +62,17 @@ fun rememberResolvedPageUrl(page: org.nekosukuriputo.nekuva.parsers.model.MangaP
  * at full resolution once it becomes foreground (same trade-off as Doki's RecyclerView holders).
  */
 @Composable
-fun rememberReaderPageModel(url: String?, foreground: Boolean = true): ImageRequest? {
+fun rememberReaderPageModel(
+	url: String?,
+	foreground: Boolean = true,
+	isWebtoon: Boolean = false,
+): ImageRequest? {
 	val options = LocalReaderImageOptions.current
 	val context = LocalPlatformContext.current
 	val source = LocalReaderMangaSource.current
-	return remember(url, options, foreground, source) {
+	return remember(url, options, foreground, isWebtoon, source) {
 		if (url == null) return@remember null
-		buildReaderPageRequest(context, url, options, foreground, source)
+		buildReaderPageRequest(context, url, options, foreground, source, isWebtoon)
 	}
 }
 
@@ -77,15 +86,33 @@ fun buildReaderPageRequest(
 	options: ReaderImageOptions,
 	foreground: Boolean,
 	source: MangaSource? = null,
+	isWebtoon: Boolean = false,
 ): ImageRequest = ImageRequest.Builder(context)
 	.data(url)
+	.crossfade(false)
+	.precision(Precision.INEXACT)
 	.apply {
 		if (options.crop) transformations(CropBordersTransformation)
-		if (options.optimize && !foreground) size(OPTIMIZED_OFFSCREEN_SIZE)
+		if (isWebtoon) {
+			size(Size.ORIGINAL)
+			maxBitmapSize(Size(4096, 32768))
+			// Sliced GPU-ready bitmaps live in WebtoonPageMemoryCache; skip Coil's unsliced RAM cache
+			// so each tall strip isn't held in memory twice. Disk cache stays active.
+			memoryCachePolicy(CachePolicy.DISABLED)
+		} else if (options.optimize && !foreground) {
+			size(OPTIMIZED_OFFSCREEN_SIZE)
+		}
 		if (source != null) mangaSourceExtra(source)
 	}
-	.applyEnhancedColors(options.enhancedColors)
+	.applyReaderBitmapOptions(
+		enhancedColors = options.enhancedColors,
+		// Webtoon slices are converted to HARDWARE after cropping/slicing; paged mode uses HARDWARE directly unless cropping.
+		allowHardware = !isWebtoon && !options.crop,
+	)
 	.build()
+
+fun webtoonPageCacheKey(url: String, options: ReaderImageOptions, source: MangaSource?): String =
+	"${source?.name.orEmpty()}|${options.crop}|${options.enhancedColors}|$url"
 
 /** Reduced decode size for off-screen pages under `reader_optimize` (Doki down-samples off-screen ~4×). */
 private const val OPTIMIZED_OFFSCREEN_SIZE = 720

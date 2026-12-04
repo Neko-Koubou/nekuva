@@ -12,6 +12,10 @@ import coil3.compose.setSingletonImageLoaderFactory
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
 import org.nekosukuriputo.nekuva.core.parser.AppMangaLoaderContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -56,6 +60,11 @@ fun InstallNekuvaImageLoader() {
             org.nekosukuriputo.nekuva.core.image.platformImageDecoderFactory()?.let { add(it) }
         }
             // Persist images (esp. source favicons) on disk so they're fetched once, not every launch (Doki).
+            .memoryCache {
+                coil3.memory.MemoryCache.Builder()
+                    .maxSizePercent(context, 0.25)
+                    .build()
+            }
             .diskCache {
                 coil3.disk.DiskCache.Builder()
                     .directory(org.nekosukuriputo.nekuva.core.image.imageDiskCacheDir(context))
@@ -70,13 +79,6 @@ fun InstallNekuvaImageLoader() {
 @Composable
 fun App() {
     InstallNekuvaImageLoader()
-
-    val parserContext = koinInject<AppMangaLoaderContext>()
-    var dummyData by remember { mutableStateOf("Loading...") }
-    
-    LaunchedEffect(Unit) {
-        dummyData = parserContext.fetchDummyData()
-    }
 
     // Load any installed runtime-extension bundle at startup so its sources override the bundled ones
     // app-wide (not just after opening About). Best-effort, off the main thread.
@@ -107,15 +109,24 @@ fun App() {
     // Launcher dynamic shortcuts (Doki dynamic_shortcuts): keep them in sync with recent history
     // (Android only; Desktop is a no-op). Clears them when the setting is off.
     val historyRepoForShortcuts = koinInject<org.nekosukuriputo.nekuva.history.data.HistoryRepository>()
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        historyRepoForShortcuts.observeAll(4).collect { recent ->
-            val shortcuts = if (settings.isDynamicShortcutsEnabled) {
+    LaunchedEffect(Unit) {
+        combine(
+            historyRepoForShortcuts.observeAll(4),
+            settings.observeBoolean(org.nekosukuriputo.nekuva.core.prefs.AppSettings.KEY_SHORTCUTS, true)
+                .distinctUntilChanged(),
+        ) { recent, enabled ->
+            if (enabled) {
                 recent.map { org.nekosukuriputo.nekuva.core.shortcuts.MangaShortcut(it.id, it.title) }
             } else {
                 emptyList()
             }
-            org.nekosukuriputo.nekuva.core.shortcuts.updateDynamicShortcuts(shortcuts)
         }
+            .distinctUntilChanged()
+            .collect { shortcuts ->
+                withContext(Dispatchers.IO) {
+                    org.nekosukuriputo.nekuva.core.shortcuts.updateDynamicShortcuts(shortcuts)
+                }
+            }
     }
 
     // Ad blocker (Doki AdListUpdateService): download/refresh EasyList on launch when adblock is on, so

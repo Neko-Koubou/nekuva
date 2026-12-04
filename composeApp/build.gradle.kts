@@ -97,7 +97,7 @@ val generateScrobblerSecrets by tasks.registering {
 // desktopPackageVersion is the INSTALLER version: jpackage/MSI/DMG require MAJOR.MINOR.PATCH with
 // MAJOR > 0 (so "-beta" / leading-zero majors are rejected). It's just for upgrade ordering – the
 // user-facing version is appVersion (AppInfo / About / release tag).
-val defaultVersion = "2.1.0"
+val defaultVersion = "2.2.0"
 val defaultExtsVersion = "v1.0.25"
 val nekuvaExts = "com.github.Neko-Koubou:nekuva-exts:$defaultExtsVersion"
 val appCodename = "Teo" // Change this per major update!
@@ -149,7 +149,7 @@ val syncIosSharedSources by tasks.registering {
         outRoot.mkdirs()
 
         val jvmAnnotationLineRegex = Regex("""^\s*@file:JvmName\([^)]*\)\s*$""")
-        val inlineJvmAnnotationsRegex = Regex("""@(?:JvmInline|JvmField|JvmStatic|JvmOverloads|JvmSuppressWildcards|JvmWildcard|Synchronized|Volatile|Transient)\b\s*""")
+        val inlineJvmAnnotationsRegex = Regex("""@(?:JvmInline|JvmField|JvmStatic|JvmOverloads|JvmSuppressWildcards|JvmWildcard|Synchronized|Transient)\b\s*""")
         val suppressWarningsRegex = Regex("""@SuppressWarnings\b""")
         val enumSetNoneOfRegex = Regex("""EnumSet\.noneOf\(([A-Za-z0-9_.]+)::class\.java\)""")
         val enumSetAllOfRegex = Regex("""EnumSet\.allOf\(([A-Za-z0-9_.]+)::class\.java\)""")
@@ -186,6 +186,8 @@ val syncIosSharedSources by tasks.registering {
                             continue
                         }
                         var cleaned = inlineJvmAnnotationsRegex.replace(rawLine, "")
+                        cleaned = cleaned.replace("import kotlin.jvm.Volatile", "import kotlin.concurrent.Volatile")
+                        cleaned = cleaned.replace("@Volatile", "@kotlin.concurrent.Volatile")
                         cleaned = suppressWarningsRegex.replace(cleaned, "@Suppress")
                         cleaned = enumSetNoneOfRegex.replace(cleaned, "EnumSet.noneOf<$1>()")
                         cleaned = enumSetAllOfRegex.replace(cleaned, "EnumSet.allOf<$1>()")
@@ -249,8 +251,7 @@ kotlin {
             if (iosCiFastLink && buildType == org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType.RELEASE) {
                 freeCompilerArgs += listOf(
                     "-Xadd-light-debug=disable",
-                    "-Xllvm-module-passes=default<O1>",
-                    "-Xdisable-phases=BuildDFG,DevirtualizationAnalysis,PreCodegenInliner,DCEPhase,Devirtualization,EscapeAnalysis,RemoveRedundantCallsToStaticInitializersPhase,LTOBitcodeOptimization",
+                    "-Xdisable-phases=LTOBitcodeOptimization",
                 )
             }
         }

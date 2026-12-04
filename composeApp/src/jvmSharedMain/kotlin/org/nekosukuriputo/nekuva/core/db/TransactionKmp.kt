@@ -1,9 +1,15 @@
 ﻿package org.nekosukuriputo.nekuva.core.db
 
-import org.nekosukuriputo.nekuva.core.db.MangaDatabase
+import androidx.room.immediateTransaction
+import androidx.room.useWriterConnection
 
-suspend fun <T> MangaDatabase.withTransactionKmp(block: suspend () -> T): T {
-    // For now, execute without a transaction wrapper on KMP.
-    // Room KMP is in alpha/beta, withTransaction might be missing in desktop target.
-    return block()
-}
+suspend fun <T> MangaDatabase.withTransactionKmp(block: suspend () -> T): T =
+    useWriterConnection { transactor ->
+        if (transactor.inTransaction()) {
+            block()
+        } else {
+            transactor.immediateTransaction {
+                block()
+            }
+        }
+    }

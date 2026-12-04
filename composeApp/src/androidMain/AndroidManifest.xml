@@ -80,6 +80,7 @@
             android:exported="false"
             android:documentLaunchMode="always"
             android:autoRemoveFromRecents="false"
+            android:theme="@style/Theme.Nekuva"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
 
         <!-- Recently-read manga home-screen widget (Doki widget/recent). Android-only platform surface. -->

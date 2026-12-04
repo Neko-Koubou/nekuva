@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.navigation.toRoute
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -222,6 +223,11 @@ class ReaderViewModel(
     private var loadedPages: List<LoadedPage> = emptyList()     // continuous, multi-chapter
     private var currentChapterId: Long = 0L                     // chapter of the visible page
     private var currentVisibleIndex: Int = 0                    // index into loadedPages
+    private var lastReportedChapterId: Long = -1L
+    private var lastReportedPageInChapter: Int = -1
+    private var historyWrittenForManga: Boolean = false
+    private var pendingHistoryPage: LoadedPage? = null
+    private var historyWriteJob: Job? = null
 
     // Reactive bookmark state of the currently visible page (drives the toolbar bookmark icon).
     private val bookmarkKey = MutableStateFlow<Triple<Manga, Long, Int>?>(null)
@@ -398,6 +404,7 @@ class ReaderViewModel(
     }
 
     override fun onCleared() {
+        flushPendingHistory()
         // Tear down the Discord presence + end the stats session when leaving the reader.
         runCatching { discordRpcManager.clearRpc() }
         runCatching { statsCollector.onPause(mangaId) }
@@ -553,6 +560,10 @@ class ReaderViewModel(
     fun onVisibleIndexChanged(index: Int) {
         val lp = loadedPages.getOrNull(index) ?: return
         currentVisibleIndex = index
+        if (lp.chapterId == lastReportedChapterId && lp.pageInChapter == lastReportedPageInChapter) return
+        val chapterChanged = lp.chapterId != currentChapterId
+        lastReportedChapterId = lp.chapterId
+        lastReportedPageInChapter = lp.pageInChapter
         manga?.let { bookmarkKey.value = Triple(it, lp.chapterId, lp.pageInChapter) }
         run {
             val total = loadedPages.count { it.chapterId == lp.chapterId }
@@ -560,9 +571,14 @@ class ReaderViewModel(
                 ?.let { c -> c.title?.takeIf { it.isNotEmpty() } ?: c.name } ?: ""
             _pageIndicator.value = PageIndicator(lp.pageInChapter + 1, total, chapterName)
         }
-        writeHistory(lp)
+        if (chapterChanged) {
+            flushPendingHistory()
+            scheduleWriteHistory(lp, immediate = true)
+        } else {
+            scheduleWriteHistory(lp, immediate = false)
+        }
         recordStats(lp)
-        if (lp.chapterId != currentChapterId) {
+        if (chapterChanged) {
             // The visible page crossed into another (already-appended) chapter — update the toolbar
             // without moving the scroll position (scrollToken unchanged).
             currentChapterId = lp.chapterId
@@ -590,6 +606,38 @@ class ReaderViewModel(
 
     fun loadAdjacentChapters(isNext: Boolean) {
         if (isNext) appendNextChapter() else prependPrevChapter()
+    }
+
+    private fun scheduleWriteHistory(lp: LoadedPage, immediate: Boolean) {
+        if (_isIncognito.value) {
+            pendingHistoryPage = null
+            return
+        }
+        if (immediate || !historyWrittenForManga) {
+            historyWriteJob?.cancel()
+            historyWriteJob = null
+            pendingHistoryPage = null
+            historyWrittenForManga = true
+            writeHistory(lp)
+        } else {
+            pendingHistoryPage = lp
+            historyWriteJob?.cancel()
+            historyWriteJob = viewModelScope.launch {
+                delay(HISTORY_DEBOUNCE_MS)
+                val pending = pendingHistoryPage ?: return@launch
+                pendingHistoryPage = null
+                writeHistory(pending)
+            }
+        }
+    }
+
+    /** Flush any debounced history progress immediately on chapter change or reader exit. */
+    fun flushPendingHistory() {
+        historyWriteJob?.cancel()
+        historyWriteJob = null
+        val pending = pendingHistoryPage ?: return
+        pendingHistoryPage = null
+        writeHistory(pending)
     }
 
     private fun writeHistory(lp: LoadedPage) {
@@ -767,7 +815,10 @@ class ReaderViewModel(
     }
 
     private fun loadChapterAt(target: MangaChapter, page: Int) {
+        flushPendingHistory()
         navJob?.cancel()
+        lastReportedChapterId = -1L
+        lastReportedPageInChapter = -1
         navJob = viewModelScope.launch {
             _uiState.value = ReaderUiState.Loading
             try {
@@ -778,7 +829,7 @@ class ReaderViewModel(
                 maybeScrobble(target.id)
                 emitChapterToast(target.id)
                 val resume = page.coerceIn(0, (loadedPages.size - 1).coerceAtLeast(0))
-                loadedPages.getOrNull(resume)?.let { writeHistory(it) }
+                loadedPages.getOrNull(resume)?.let { scheduleWriteHistory(it, immediate = true) }
                 scrollTarget = resume
                 scrollToken++
                 emitSuccess()
@@ -859,6 +910,7 @@ class ReaderViewModel(
     private companion object {
         const val END_THRESHOLD = 2
         const val PAGES_TRIM_THRESHOLD = 120 // Doki parity: cap continuous-list pages (webtoon)
+        const val HISTORY_DEBOUNCE_MS = 350L
     }
 }
 

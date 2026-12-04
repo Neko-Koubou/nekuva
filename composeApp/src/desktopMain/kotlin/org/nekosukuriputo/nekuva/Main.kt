@@ -51,9 +51,16 @@ fun main() {
     initKoin()
     // One-time cleanup: Desktop no longer uses the OkHttp HTTP response cache (it could store source-site
     // ad/redirect JS that Windows Defender flags as Trojan:JS/Redirector). Remove any stale ~/.nekuva/http_cache
-    // left by older builds so upgrading testers don't keep the flagged files. Best-effort; ignore failures.
-    runCatching {
-        File(File(System.getProperty("user.home"), ".nekuva"), "http_cache").deleteRecursively()
+    // off the main thread so cold startup is never blocked before opening the window.
+    Thread {
+        runCatching {
+            val stale = File(File(System.getProperty("user.home"), ".nekuva"), "http_cache")
+            if (stale.exists()) stale.deleteRecursively()
+        }
+    }.apply {
+        isDaemon = true
+        name = "nekuva-cache-cleanup"
+        start()
     }
     // Global crash reporter (Doki ACRA replacement): log uncaught exceptions to ~/.nekuva/crash.
     org.nekosukuriputo.nekuva.core.diagnostics.CrashReporter.install()

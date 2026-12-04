@@ -3,6 +3,7 @@ package org.nekosukuriputo.nekuva.reader.ui
 import org.nekosukuriputo.nekuva.core.exceptions.requestUserAgent
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -19,6 +20,7 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -26,6 +28,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.datetime.toLocalDateTime
@@ -44,6 +47,7 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.SdCard
 import androidx.compose.material.icons.filled.PlayArrow
 import coil3.compose.AsyncImage
+import coil3.compose.AsyncImagePainter
 import org.nekosukuriputo.nekuva.bookmarks.domain.Bookmark
 import org.nekosukuriputo.nekuva.core.prefs.ReaderControl
 import org.nekosukuriputo.nekuva.reader.domain.ReaderColorFilter
@@ -69,7 +73,6 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.SubcomposeAsyncImage
 import org.jetbrains.compose.resources.stringResource
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -122,7 +125,6 @@ fun ReaderScreen(
     val uiState by viewModel.uiState.collectAsState()
     val isBookmarked by viewModel.isBookmarked.collectAsState()
     val readerMode by viewModel.readerMode.collectAsState()
-    val pageIndicator by viewModel.pageIndicator.collectAsState()
     val bookmarks by viewModel.bookmarks.collectAsState()
     val colorFilterState by viewModel.colorFilter.collectAsState()
     val composeColorFilter = remember(colorFilterState) { colorFilterState.toComposeColorFilter() }
@@ -244,12 +246,13 @@ fun ReaderScreen(
 
     // Platform window controls (Android: keep-screen-on / fullscreen / orientation; Desktop: no-op).
     val windowController = rememberReaderWindowController()
+    val isFullscreen = remember { settings.isReaderFullscreenEnabled }
     // Volume-key page navigation events (Android forwards via MainActivity; Desktop never emits).
     val navEvents = remember { MutableSharedFlow<Int>(extraBufferCapacity = 4) }
     DisposableEffect(Unit) {
         windowController.apply(
             keepScreenOn = settings.isReaderKeepScreenOn,
-            fullscreen = settings.isReaderFullscreenEnabled,
+            fullscreen = isFullscreen,
             orientationIndex = settings.readerScreenOrientation,
         )
         if (settings.isReaderVolumeButtonsEnabled) {
@@ -261,11 +264,13 @@ fun ReaderScreen(
             }
         }
         onDispose {
+            viewModel.flushPendingHistory()
             windowController.reset()
             ReaderKeyEvents.volumeKeyHandler = null
         }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
         // Full-bleed: the page fills the whole screen (no status-bar gap). The TopAppBar self-insets for
         // the status bar; the bottom bar adds navigationBarsPadding below.
@@ -347,19 +352,12 @@ fun ReaderScreen(
                     // status bar/notch on this device, so adding the cutout inset here only doubled the empty
                     // band). It still RESERVES its own thin height (Column row), so the page below never
                     // overlaps it. Shown only when the controls are hidden (the app bar takes over otherwise).
-                    if (!controlsVisible && pageIndicator.total > 0 && (showInfoBar || showPageNumbers)) {
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            if (showInfoBar) {
-                                ReaderInfoBar(indicator = pageIndicator, transparent = infoBarTransparent)
-                            } else {
-                                Text(
-                                    text = "${pageIndicator.page} / ${pageIndicator.total}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.align(Alignment.Center).padding(vertical = 4.dp),
-                                )
-                            }
-                        }
+                    if (!controlsVisible && (showInfoBar || showPageNumbers)) {
+                        ReaderTopInfoOverlay(
+                            pageIndicatorFlow = viewModel.pageIndicator,
+                            showInfoBar = showInfoBar,
+                            infoBarTransparent = infoBarTransparent,
+                        )
                     }
                   Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                   CompositionLocalProvider(
@@ -411,9 +409,9 @@ fun ReaderScreen(
                             )
                         }
                         AnimatedVisibility(visible = controlsVisible) {
-                            ReaderActionsBar(
+                            ReaderBottomBarHost(
                                 controls = controls,
-                                indicator = pageIndicator,
+                                pageIndicatorFlow = viewModel.pageIndicator,
                                 hasPrev = state.hasPrev,
                                 hasNext = state.hasNext,
                                 isBookmarked = isBookmarked,
@@ -449,58 +447,56 @@ fun ReaderScreen(
         }
     }
 
-    if (showConfigSheet) {
-        ReaderConfigSheet(
-            settings = settings,
-            isBookmarked = isBookmarked,
-            isIncognito = isIncognito,
-            onToggleIncognito = { viewModel.toggleIncognito() },
-            mode = readerMode,
-            onSelectMode = {
-                viewModel.setReaderMode(it)
-                // Close the sheet so the reader swaps modes WITHOUT the modal scrim still on top — leaving
-                // it open made the fresh paged reader compose under the modal and intermittently lost its
-                // taps/long-press (app bar + chapter button wouldn't toggle until an app restart).
-                showConfigSheet = false
-            },
-            onToggleBookmark = {
-                viewModel.toggleBookmark()
-                showConfigSheet = false
-            },
-            onSavePage = {
-                viewModel.savePage()
-                showConfigSheet = false
-            },
-            onSharePage = {
-                viewModel.sharePage()
-                showConfigSheet = false
-            },
-            onAutoScroll = {
-                autoScrollActive = !autoScrollActive
-                showConfigSheet = false
-            },
-            rotateSupported = windowController.supportsOrientation,
-            onRotate = {
-                windowController.toggleOrientationLock()
-                showConfigSheet = false
-            },
-            onColorCorrection = {
-                showConfigSheet = false
-                showColorSheet = true
-            },
-            imageServerAvailable = imageServer != null,
-            onImageServer = {
-                showConfigSheet = false
-                showImageServerDialog = true
-            },
-            onImageOptionsChanged = { imageOptionsVersion++ },
-            onOpenSettings = {
-                showConfigSheet = false
-                onOpenSettings()
-            },
-            onDismiss = { showConfigSheet = false },
-        )
-    }
+    ReaderConfigSheet(
+        visible = showConfigSheet,
+        fullscreen = isFullscreen,
+        settings = settings,
+        isBookmarked = isBookmarked,
+        isIncognito = isIncognito,
+        onToggleIncognito = { viewModel.toggleIncognito() },
+        mode = readerMode,
+        onSelectMode = {
+            viewModel.setReaderMode(it)
+            // Close the sheet so the reader swaps modes cleanly without the scrim still on top.
+            showConfigSheet = false
+        },
+        onToggleBookmark = {
+            viewModel.toggleBookmark()
+            showConfigSheet = false
+        },
+        onSavePage = {
+            viewModel.savePage()
+            showConfigSheet = false
+        },
+        onSharePage = {
+            viewModel.sharePage()
+            showConfigSheet = false
+        },
+        onAutoScroll = {
+            autoScrollActive = !autoScrollActive
+            showConfigSheet = false
+        },
+        rotateSupported = windowController.supportsOrientation,
+        onRotate = {
+            windowController.toggleOrientationLock()
+            showConfigSheet = false
+        },
+        onColorCorrection = {
+            showConfigSheet = false
+            showColorSheet = true
+        },
+        imageServerAvailable = imageServer != null,
+        onImageServer = {
+            showConfigSheet = false
+            showImageServerDialog = true
+        },
+        onImageOptionsChanged = { imageOptionsVersion++ },
+        onOpenSettings = {
+            showConfigSheet = false
+            onOpenSettings()
+        },
+        onDismiss = { showConfigSheet = false },
+    )
     if (showImageServerDialog) {
         val state = imageServer
         if (state != null) {
@@ -516,13 +512,13 @@ fun ReaderScreen(
             showImageServerDialog = false
         }
     }
-    if (showColorSheet) {
-        ColorCorrectionSheet(
-            current = colorFilterState,
-            onChange = { viewModel.setColorFilter(it) },
-            onDismiss = { showColorSheet = false },
-        )
-    }
+    ColorCorrectionSheet(
+        visible = showColorSheet,
+        fullscreen = isFullscreen,
+        current = colorFilterState,
+        onChange = { viewModel.setColorFilter(it) },
+        onDismiss = { showColorSheet = false },
+    )
     if (showNsfwIncognitoDialog) {
         var dontAskAgain by remember { mutableStateOf(false) }
         AlertDialog(
@@ -559,25 +555,84 @@ fun ReaderScreen(
         )
     }
 
-    if (showChaptersSheet) {
-        val state = uiState
-        if (state is ReaderUiState.Success) {
-            ReaderChaptersSheet(
-                chapters = state.chapters,
-                pagesPreview = viewModel.chaptersPreview.collectAsState().value,
-                bookmarks = bookmarks,
-                branches = state.branches,
-                selectedBranch = state.selectedBranch,
-                onBranchSelect = { viewModel.setBranch(it) },
-                onChapterClick = { id -> viewModel.goToChapterById(id); showChaptersSheet = false },
-                onPageClick = { index -> viewModel.jumpToPageIndex(index); showChaptersSheet = false },
-                onBookmarkClick = { chapterId, page -> viewModel.goToChapterAtPage(chapterId, page); showChaptersSheet = false },
-                onDismiss = { showChaptersSheet = false },
-                onLoadPagesPreview = { viewModel.loadChaptersPreview() },
-                onLoadAdjacentPagesPreview = { viewModel.loadAdjacentChaptersPreview(it) },
+    val successState = uiState as? ReaderUiState.Success
+    ReaderChaptersSheet(
+        visible = showChaptersSheet && successState != null,
+        fullscreen = isFullscreen,
+        chapters = successState?.chapters.orEmpty(),
+        pagesPreview = viewModel.chaptersPreview.collectAsState().value,
+        bookmarks = bookmarks,
+        branches = successState?.branches.orEmpty(),
+        selectedBranch = successState?.selectedBranch,
+        onBranchSelect = { viewModel.setBranch(it) },
+        onChapterClick = { id -> viewModel.goToChapterById(id); showChaptersSheet = false },
+        onPageClick = { index -> viewModel.jumpToPageIndex(index); showChaptersSheet = false },
+        onBookmarkClick = { chapterId, page -> viewModel.goToChapterAtPage(chapterId, page); showChaptersSheet = false },
+        onDismiss = { showChaptersSheet = false },
+        onLoadPagesPreview = { viewModel.loadChaptersPreview() },
+        onLoadAdjacentPagesPreview = { viewModel.loadAdjacentChaptersPreview(it) },
+    )
+    } // root Box
+}
+
+@Composable
+private fun ReaderTopInfoOverlay(
+    pageIndicatorFlow: StateFlow<PageIndicator>,
+    showInfoBar: Boolean,
+    infoBarTransparent: Boolean,
+) {
+    val pageIndicator by pageIndicatorFlow.collectAsState()
+    if (pageIndicator.total <= 0) return
+    Box(modifier = Modifier.fillMaxWidth()) {
+        if (showInfoBar) {
+            ReaderInfoBar(indicator = pageIndicator, transparent = infoBarTransparent)
+        } else {
+            Text(
+                text = "${pageIndicator.page} / ${pageIndicator.total}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.align(Alignment.Center).padding(vertical = 4.dp),
             )
         }
     }
+}
+
+@Composable
+private fun ReaderBottomBarHost(
+    controls: Set<ReaderControl>,
+    pageIndicatorFlow: StateFlow<PageIndicator>,
+    hasPrev: Boolean,
+    hasNext: Boolean,
+    isBookmarked: Boolean,
+    autoScrollActive: Boolean,
+    onPrevChapter: () -> Unit,
+    onNextChapter: () -> Unit,
+    onSeek: (Int) -> Unit,
+    onOpenChapters: () -> Unit,
+    onToggleBookmark: () -> Unit,
+    onSavePage: () -> Unit,
+    onToggleAutoScroll: () -> Unit,
+    rotateSupported: Boolean,
+    onRotate: () -> Unit,
+) {
+    val pageIndicator by pageIndicatorFlow.collectAsState()
+    ReaderActionsBar(
+        controls = controls,
+        indicator = pageIndicator,
+        hasPrev = hasPrev,
+        hasNext = hasNext,
+        isBookmarked = isBookmarked,
+        autoScrollActive = autoScrollActive,
+        onPrevChapter = onPrevChapter,
+        onNextChapter = onNextChapter,
+        onSeek = onSeek,
+        onOpenChapters = onOpenChapters,
+        onToggleBookmark = onToggleBookmark,
+        onSavePage = onSavePage,
+        onToggleAutoScroll = onToggleAutoScroll,
+        rotateSupported = rotateSupported,
+        onRotate = onRotate,
+    )
 }
 
 /**
@@ -682,9 +737,10 @@ private fun ReaderActionsBar(
  * to settings (the double-page renderer itself is a later R4 increment). Save-page / auto-scroll /
  * rotate are platform actions wired in a later R4 increment.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ReaderConfigSheet(
+    visible: Boolean,
+    fullscreen: Boolean,
     settings: org.nekosukuriputo.nekuva.core.prefs.AppSettings,
     isBookmarked: Boolean,
     isIncognito: Boolean,
@@ -704,10 +760,9 @@ private fun ReaderConfigSheet(
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    ReaderBottomSheet(visible = visible, onDismiss = onDismiss, fullscreen = fullscreen) {
         Column(
-            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(max = 560.dp).verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
         ) {
             Text(
                 text = stringResource(Res.string.options),
@@ -835,20 +890,20 @@ private fun ImageServerDialog(
 }
 
 /** In-reader colour correction panel — sliders + toggles update the per-manga filter live (Doki parity). */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ColorCorrectionSheet(
+    visible: Boolean,
+    fullscreen: Boolean,
     current: ReaderColorFilter,
     onChange: (ReaderColorFilter) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var filter by remember { mutableStateOf(current) }
+    var filter by remember(current, visible) { mutableStateOf(current) }
     fun update(new: ReaderColorFilter) {
         filter = new
         onChange(new)
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    ReaderBottomSheet(visible = visible, onDismiss = onDismiss, fullscreen = fullscreen) {
         Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
             Text(stringResource(Res.string.color_correction), style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(8.dp))
@@ -1061,9 +1116,10 @@ private fun org.nekosukuriputo.nekuva.core.model.ZoomMode.toContentScale(): Cont
 }
 
 /** Doki-style reader chapter sheet: tabs for the chapter list, page thumbnails, and bookmarks. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ReaderChaptersSheet(
+    visible: Boolean,
+    fullscreen: Boolean,
     chapters: List<ReaderChapterItem>,
     pagesPreview: ReaderPagesPreviewState,
     bookmarks: List<Bookmark>,
@@ -1077,32 +1133,31 @@ private fun ReaderChaptersSheet(
     onLoadPagesPreview: () -> Unit,
     onLoadAdjacentPagesPreview: (Boolean) -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var tab by remember { mutableIntStateOf(0) } // 0=list, 1=grid, 2=bookmarks
-    
-    androidx.compose.runtime.LaunchedEffect(tab) {
-        if (tab == 1) onLoadPagesPreview()
+
+    LaunchedEffect(visible, tab) {
+        if (visible && tab == 1) onLoadPagesPreview()
     }
-    
+
     val pagesGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
-    
-    if (pagesPreview is ReaderPagesPreviewState.Success) {
-        androidx.compose.runtime.LaunchedEffect(pagesGridState.firstVisibleItemIndex) {
+
+    if (visible && pagesPreview is ReaderPagesPreviewState.Success) {
+        LaunchedEffect(pagesGridState.firstVisibleItemIndex) {
             val lastIdx = pagesGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             val totalItems = pagesGridState.layoutInfo.totalItemsCount
             if (totalItems > 0 && lastIdx >= totalItems - 10) {
                 onLoadAdjacentPagesPreview(true)
             }
-            
+
             // Only fetch previous if we actually scrolled UP to the top (meaning we aren't at index 0 from initial load)
             // or if we hit the top after prepending.
             if (pagesGridState.firstVisibleItemIndex < 10) {
                 onLoadAdjacentPagesPreview(false)
             }
         }
-        
+
         var previousFirstChapterId by remember { mutableStateOf<Long?>(null) }
-        androidx.compose.runtime.LaunchedEffect(pagesPreview.items) {
+        LaunchedEffect(pagesPreview.items) {
             val currentFirst = pagesPreview.items.firstOrNull()?.first?.id
             if (previousFirstChapterId != null && currentFirst != null && currentFirst != previousFirstChapterId) {
                 // Find how many grid items were inserted BEFORE the old first chapter
@@ -1122,7 +1177,7 @@ private fun ReaderChaptersSheet(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    ReaderBottomSheet(visible = visible, onDismiss = onDismiss, fullscreen = fullscreen) {
         Column(modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
             // Branch / translation selector (Doki) — only when the manga has more than one branch.
             if (branches.isNotEmpty()) {
@@ -1377,9 +1432,8 @@ private fun ZoomButtons(modifier: Modifier = Modifier, onZoomIn: () -> Unit, onZ
 }
 
 /**
- * Warms Coil's cache for the next [PRELOAD_AHEAD] pages after [currentIndex] (Doki's PageLoader.prefetch),
- * using the same request flags as the on-screen pages so they hit the cache. A no-op when preloading is
- * not allowed by the network policy (Doki pages_preload).
+ * Warms Coil's cache around [currentIndex] (bidirectional: ahead + behind) using the same request flags
+ * as the on-screen pages so they hit the cache. A no-op when preloading is disallowed by network policy.
  */
 @Composable
 private fun ReaderPagePreloader(pages: List<LoadedPage>, currentIndex: Int, enabled: Boolean) {
@@ -1389,20 +1443,72 @@ private fun ReaderPagePreloader(pages: List<LoadedPage>, currentIndex: Int, enab
     val source = LocalReaderMangaSource.current
     val loader = remember(context) { coil3.SingletonImageLoader.get(context) }
     LaunchedEffect(currentIndex, pages.size, options, source) {
-        val start = (currentIndex + 1).coerceAtLeast(0)
-        val end = (start + PRELOAD_AHEAD).coerceAtMost(pages.size)
-        for (i in start until end) {
+        val fwdStart = (currentIndex + 1).coerceAtLeast(0)
+        val fwdEnd = (fwdStart + PRELOAD_AHEAD).coerceAtMost(pages.size)
+        for (i in fwdStart until fwdEnd) {
             val url = pages.getOrNull(i)?.page?.url ?: continue
-            loader.enqueue(buildReaderPageRequest(context, url, options, foreground = false, source = source))
+            loader.enqueue(buildReaderPageRequest(context, url, options, foreground = false, source = source, isWebtoon = false))
+        }
+        val backEnd = (currentIndex - PRELOAD_BEHIND).coerceAtLeast(0)
+        for (i in (currentIndex - 1) downTo backEnd) {
+            val url = pages.getOrNull(i)?.page?.url ?: continue
+            loader.enqueue(buildReaderPageRequest(context, url, options, foreground = false, source = source, isWebtoon = false))
         }
     }
 }
 
-// Pages to warm into Coil's cache ahead of the current page (Doki PageLoader PREFETCH_LIMIT = 6/10). With
-// the manga client's CacheLimitInterceptor forcing a min cache age, these stick on disk so slow CDNs
-// (e.g. desu.photos) don't re-download on scroll-back. Larger window = fewer "page loading as I scroll"
-// stalls (the user feels per-page loading at 5).
+/**
+ * Warms [WebtoonPageMemoryCache] with pre-sliced, GPU-ready bitmaps around [currentIndex] and populates
+ * [aspectRatios] ahead of scroll so entering items reserve exact height without layout jumps.
+ */
+@Composable
+private fun WebtoonPagePreloader(
+    pages: List<LoadedPage>,
+    currentIndex: Int,
+    enabled: Boolean,
+    cache: WebtoonPageMemoryCache,
+    aspectRatios: androidx.compose.runtime.snapshots.SnapshotStateMap<String, Float>,
+) {
+    if (!enabled) return
+    val context = coil3.compose.LocalPlatformContext.current
+    val options = LocalReaderImageOptions.current
+    val source = LocalReaderMangaSource.current
+    val resolver = LocalReaderPageUrlResolver.current
+    val loader = remember(context) { coil3.SingletonImageLoader.get(context) }
+    LaunchedEffect(currentIndex, pages.size, options, source, cache) {
+        val indices = buildList {
+            val fwdStart = (currentIndex + 1).coerceAtLeast(0)
+            val fwdEnd = (fwdStart + PRELOAD_AHEAD).coerceAtMost(pages.size)
+            for (i in fwdStart until fwdEnd) add(i)
+            val backEnd = (currentIndex - PRELOAD_BEHIND).coerceAtLeast(0)
+            for (i in (currentIndex - 1) downTo backEnd) add(i)
+        }
+        for (i in indices) {
+            val page = pages.getOrNull(i)?.page ?: continue
+            val url = if (resolver != null && page.url.startsWith("http", ignoreCase = true)) {
+                runCatching { resolver(page) }.getOrDefault(page.url)
+            } else {
+                page.url
+            }
+            val key = webtoonPageCacheKey(url, options, source)
+            val cached = cache.get(key)
+            if (cached != null) {
+                if (cached.aspectRatio > 0f && aspectRatios[url] == null) {
+                    aspectRatios[url] = cached.aspectRatio
+                }
+                continue
+            }
+            val req = buildReaderPageRequest(context, url, options, foreground = true, source = source, isWebtoon = true)
+            val prepared = loadPreparedWebtoonPage(loader, req, key, cache)
+            if (prepared != null && prepared.aspectRatio > 0f) {
+                aspectRatios[url] = prepared.aspectRatio
+            }
+        }
+    }
+}
+
 private const val PRELOAD_AHEAD = 8
+private const val PRELOAD_BEHIND = 3
 
 /** Continuous vertical reader (full-width images, multi-chapter append). */
 @Composable
@@ -1430,11 +1536,18 @@ private fun WebtoonReader(
     // when the (cached) image decodes — the "black flicker" on scroll. With it, a known page reserves its
     // exact height up front, so re-scrolling is seamless.
     val aspectRatios = remember { androidx.compose.runtime.mutableStateMapOf<String, Float>() }
-    // Preload upcoming pages into Coil's cache (Doki prefetch), gated by the network policy.
-    ReaderPagePreloader(pages, listState.firstVisibleItemIndex, preloadAllowed)
+    val imageOptions = LocalReaderImageOptions.current
+    val mangaSource = LocalReaderMangaSource.current
+    val webtoonCache = remember(imageOptions, mangaSource) { WebtoonPageMemoryCache() }
+    DisposableEffect(webtoonCache) {
+        onDispose { webtoonCache.clear() }
+    }
+    // Preload upcoming & recent pages into WebtoonPageMemoryCache, gated by the network policy.
+    WebtoonPagePreloader(pages, listState.firstVisibleItemIndex, preloadAllowed, webtoonCache, aspectRatios)
     // Desktop keyboard scroll: arrow Up/Down + PageUp/Down + Space scroll by a fraction of the VISIBLE
     // viewport (not a whole page image), so reading stays continuous even in a half-height window.
     val focusRequester = remember { FocusRequester() }
+    var hasFocus by remember { mutableStateOf(false) }
     val keyScope = rememberCoroutineScope()
     LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
     fun scrollByKey(dir: Int) {
@@ -1498,13 +1611,16 @@ private fun WebtoonReader(
     Box(
         modifier = Modifier.fillMaxSize()
             .onSizeChanged { size = it }
-            // Desktop keyboard scrolling (re-acquire focus on any press, like the paged reader).
+            // Desktop keyboard scrolling (re-acquire focus on press only when unfocused).
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
-                    runCatching { focusRequester.requestFocus() }
+                    if (!hasFocus) {
+                        runCatching { focusRequester.requestFocus() }
+                    }
                 }
             }
+            .onFocusChanged { hasFocus = it.isFocused }
             .focusRequester(focusRequester)
             .focusable()
             .onKeyEvent { event ->
@@ -1558,11 +1674,25 @@ private fun WebtoonReader(
     ) {
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize().graphicsLayer(scaleX = scale, scaleY = scale, translationX = offsetX),
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                translationX = offsetX
+            },
             verticalArrangement = if (webtoonGaps) Arrangement.spacedBy(12.dp) else Arrangement.Top,
         ) {
-            itemsIndexed(items = pages, key = { _, p -> "${p.chapterId}_${p.pageInChapter}" }) { index, loadedPage ->
-                WebtoonPageItem(page = loadedPage.page, index = index, colorFilter = colorFilter, aspectRatios = aspectRatios)
+            itemsIndexed(
+                items = pages,
+                key = { _, p -> "${p.chapterId}_${p.pageInChapter}" },
+                contentType = { _, _ -> "webtoon_page" },
+            ) { index, loadedPage ->
+                WebtoonPageItem(
+                    page = loadedPage.page,
+                    index = index,
+                    colorFilter = colorFilter,
+                    aspectRatios = aspectRatios,
+                    cache = webtoonCache,
+                )
             }
         }
         org.nekosukuriputo.nekuva.core.ui.components.FastScrollbar(
@@ -1840,27 +1970,46 @@ private fun DoublePageSpread(
     ) {
         val ordered = if (isReversed) unitPages.reversedArray() else unitPages
         Row(
-            modifier = Modifier.fillMaxSize().graphicsLayer(
-                scaleX = scale,
-                scaleY = scale,
-                translationX = offset.x,
-                translationY = offset.y,
-            ),
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                translationX = offset.x
+                translationY = offset.y
+            },
         ) {
             ordered.forEach { idx ->
                 Box(modifier = Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
                     var retryHash by remember(idx) { mutableIntStateOf(0) }
+                    val pageUrl = rememberResolvedPageUrl(pages.getOrNull(idx)?.page)
+                    var loadState by remember(pageUrl, retryHash) {
+                        mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty)
+                    }
                     key(retryHash) {
-                        SubcomposeAsyncImage(
-                            model = rememberReaderPageModel(rememberResolvedPageUrl(pages.getOrNull(idx)?.page)),
+                        AsyncImage(
+                            model = rememberReaderPageModel(pageUrl),
                             contentDescription = null,
                             contentScale = contentScale,
                             colorFilter = colorFilter,
                             modifier = Modifier.fillMaxSize(),
-                            onSuccess = { st -> reportAspect(st) { onAspect(idx, it) } },
-                            loading = { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() } },
-                            error = { PageErrorRetry { retryHash++ } },
+                            onState = { st ->
+                                loadState = st
+                                if (st is AsyncImagePainter.State.Success) {
+                                    reportAspect(st) { onAspect(idx, it) }
+                                }
+                            },
                         )
+                    }
+                    when (loadState) {
+                        is AsyncImagePainter.State.Empty,
+                        is AsyncImagePainter.State.Loading -> {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator()
+                            }
+                        }
+                        is AsyncImagePainter.State.Error -> {
+                            PageErrorRetry { retryHash++ }
+                        }
+                        is AsyncImagePainter.State.Success -> Unit
                     }
                 }
             }
@@ -1936,21 +2085,35 @@ private fun ZoomablePage(
             },
         contentAlignment = pageAlignment,
     ) {
+        var loadState by remember(url, retryHash) {
+            mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty)
+        }
         key(retryHash) {
-            SubcomposeAsyncImage(
+            AsyncImage(
                 model = rememberReaderPageModel(url, foreground = active),
                 contentDescription = null,
                 contentScale = contentScale,
                 colorFilter = colorFilter,
-                modifier = Modifier.fillMaxSize().graphicsLayer(
-                    scaleX = scale,
-                    scaleY = scale,
-                    translationX = offset.x,
-                    translationY = offset.y,
-                ),
-                loading = { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() } },
-                error = { PageErrorRetry { retryHash++ } },
+                modifier = Modifier.fillMaxSize().graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offset.x
+                    translationY = offset.y
+                },
+                onState = { loadState = it },
             )
+        }
+        when (loadState) {
+            is AsyncImagePainter.State.Empty,
+            is AsyncImagePainter.State.Loading -> {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            }
+            is AsyncImagePainter.State.Error -> {
+                PageErrorRetry { retryHash++ }
+            }
+            is AsyncImagePainter.State.Success -> Unit
         }
     }
 }
@@ -1970,7 +2133,7 @@ private fun PageErrorRetry(onRetry: () -> Unit) {
 }
 
 /** Report a loaded page's aspect ratio (width/height) from a Coil success state, for wide-page detection. */
-private fun reportAspect(state: coil3.compose.AsyncImagePainter.State.Success, onAspect: (Float) -> Unit) {
+private fun reportAspect(state: AsyncImagePainter.State.Success, onAspect: (Float) -> Unit) {
     val img = state.result.image
     if (img.height > 0) onAspect(img.width.toFloat() / img.height.toFloat())
 }
@@ -1981,42 +2144,81 @@ private fun WebtoonPageItem(
     index: Int,
     colorFilter: ColorFilter?,
     aspectRatios: androidx.compose.runtime.snapshots.SnapshotStateMap<String, Float>,
+    cache: WebtoonPageMemoryCache,
 ) {
     var retryHash by remember { mutableIntStateOf(0) }
     val url = rememberResolvedPageUrl(page)
-    val knownAspect = url?.let { aspectRatios[it] }?.takeIf { it > 0f }
-    // Reserve the real height when known (cached across recycling) so re-scrolling never jumps; otherwise a
-    // ~viewport-tall placeholder keeps the gap from being a tiny box that then snaps to full height.
-    val itemModifier = if (knownAspect != null) {
-        Modifier.fillMaxWidth().aspectRatio(knownAspect)
-    } else {
-        Modifier.fillMaxWidth().wrapContentHeight()
+    val context = coil3.compose.LocalPlatformContext.current
+    val options = LocalReaderImageOptions.current
+    val source = LocalReaderMangaSource.current
+    val loader = remember(context) { coil3.SingletonImageLoader.get(context) }
+    val cacheKey = remember(url, options, source) {
+        url?.let { webtoonPageCacheKey(it, options, source) }
     }
-    val placeholderModifier = if (knownAspect != null) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(560.dp)
-    key(retryHash) {
-        SubcomposeAsyncImage(
-            model = rememberReaderPageModel(url),
-            contentDescription = "Page $index",
-            contentScale = ContentScale.FillWidth,
-            colorFilter = colorFilter,
-            modifier = itemModifier,
-            onSuccess = { st -> reportAspect(st) { a -> if (a > 0f && url != null) aspectRatios[url] = a } },
-            loading = {
-                Box(modifier = placeholderModifier, contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
-                }
-            },
-            error = {
+    val initialCached = remember(cacheKey, retryHash) {
+        cacheKey?.let { cache.get(it) }
+    }
+    var prepared by remember(cacheKey, retryHash) { mutableStateOf(initialCached) }
+    var failed by remember(cacheKey, retryHash) { mutableStateOf(false) }
+
+    LaunchedEffect(cacheKey, retryHash) {
+        if (url == null || cacheKey == null) return@LaunchedEffect
+        val hit = cache.get(cacheKey)
+        if (hit != null) {
+            prepared = hit
+            if (hit.aspectRatio > 0f && aspectRatios[url] == null) {
+                aspectRatios[url] = hit.aspectRatio
+            }
+            return@LaunchedEffect
+        }
+        failed = false
+        val request = buildReaderPageRequest(context, url, options, foreground = true, source = source, isWebtoon = true)
+        val result = loadPreparedWebtoonPage(loader, request, cacheKey, cache)
+        if (result != null) {
+            prepared = result
+            if (result.aspectRatio > 0f) {
+                aspectRatios[url] = result.aspectRatio
+            }
+        } else {
+            failed = true
+        }
+    }
+
+    val currentPrepared = prepared
+    if (currentPrepared != null && currentPrepared.aspectRatio > 0f) {
+        Column(
+            modifier = Modifier.fillMaxWidth().aspectRatio(currentPrepared.aspectRatio),
+        ) {
+            currentPrepared.slices.forEach { slice ->
+                Image(
+                    bitmap = slice.bitmap,
+                    contentDescription = "Page $index",
+                    contentScale = ContentScale.FillWidth,
+                    colorFilter = colorFilter,
+                    modifier = Modifier.fillMaxWidth().aspectRatio(slice.width.toFloat() / slice.height.toFloat()),
+                )
+            }
+        }
+    } else {
+        val knownAspect = url?.let { aspectRatios[it] }?.takeIf { it > 0f }
+        val placeholderModifier = if (knownAspect != null) {
+            Modifier.fillMaxWidth().aspectRatio(knownAspect)
+        } else {
+            Modifier.fillMaxWidth().height(560.dp)
+        }
+        Box(modifier = placeholderModifier, contentAlignment = Alignment.Center) {
+            if (failed) {
                 Column(
-                    modifier = placeholderModifier,
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
                     Text(stringResource(Res.string.error), color = MaterialTheme.colorScheme.error)
                     Spacer(modifier = Modifier.height(8.dp))
-                    Button(onClick = { retryHash++ }) { Text(stringResource(Res.string.retry)) }
+                    Button(onClick = { failed = false; retryHash++ }) { Text(stringResource(Res.string.retry)) }
                 }
-            },
-        )
+            } else {
+                CircularProgressIndicator()
+            }
+        }
     }
 }

@@ -111,18 +111,16 @@ class HistoryRepository(
 			if (!skipNsfw) {
 				db.getHistoryDao().observeAll(1).map { it.firstOrNull()?.toManga() }
 			} else {
-				db.getHistoryDao().observeAll().map { list ->
-					if (list.isEmpty()) {
-						null
-					} else {
-						val overrides = mangaRepository.getOverrides()
-						list.firstNotNullOfOrNull { item ->
-							val raw = item.toManga()
-							val effective = if (overrides.isEmpty()) raw else raw.withOverride(overrides[raw.id])
-							effective.takeUnless { it.isNsfw() }
+				val batchLimit = 20
+				db.getHistoryDao().observeAll(ListSortOrder.LAST_READ, setOf(ListFilterOption.SFW), batchLimit)
+					.map { list ->
+						val first = filterHistoryList(list, skipNsfw = true).firstOrNull()
+						if (first != null || list.size < batchLimit) {
+							first
+						} else {
+							getList(0, 1).firstOrNull()
 						}
 					}
-				}
 			}
 		}
 	}
@@ -140,9 +138,16 @@ class HistoryRepository(
 			if (!skipNsfw) {
 				db.getHistoryDao().observeAll(limit).map { list -> list.map { it.toManga() } }
 			} else {
-				db.getHistoryDao().observeAll().map { list ->
-					filterHistoryList(list, skipNsfw = true).take(limit)
-				}
+				val batchLimit = maxOf(limit * 4, 20)
+				db.getHistoryDao().observeAll(ListSortOrder.LAST_READ, setOf(ListFilterOption.SFW), batchLimit)
+					.map { list ->
+						val filtered = filterHistoryList(list, skipNsfw = true)
+						if (filtered.size >= limit || list.size < batchLimit) {
+							filtered.take(limit)
+						} else {
+							getList(0, limit)
+						}
+					}
 			}
 		}
 	}
@@ -194,7 +199,7 @@ class HistoryRepository(
 			return
 		}
 		db.withTransactionKmp {
-			mangaRepository.storeManga(manga, replaceExisting = true)
+			mangaRepository.storeManga(manga, replaceExisting = false)
 			val branch = manga.chapters?.findById(chapterId)?.branch
 			db.getHistoryDao().upsert(
 				HistoryEntity(

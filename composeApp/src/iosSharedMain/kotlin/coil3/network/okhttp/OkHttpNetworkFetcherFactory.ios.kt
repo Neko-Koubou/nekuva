@@ -11,6 +11,7 @@ import coil3.network.httpHeaders
 import coil3.request.Options
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -63,51 +64,68 @@ private class IosOkHttpFetcher(
             }
         }
 
-        val response = callFactory().newCall(reqBuilder.build()).execute()
-        if (!response.isSuccessful) {
-            response.close()
-            throw okio.IOException("HTTP ${response.code}: ${response.message}")
+        val call = callFactory().newCall(reqBuilder.build())
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
         }
-
-        val body = response.body
-        val mimeType = body.contentType()?.let { "${it.type}/${it.subtype}" }
-        val bytes = try {
-            body.bytes()
+        val response = try {
+            call.execute()
         } finally {
-            response.close()
+            cancelHandle?.dispose()
         }
 
-        if (options.diskCachePolicy.writeEnabled && diskCache != null && bytes.isNotEmpty()) {
-            val editor = diskCache.openEditor(cacheKey)
-            if (editor != null) {
-                try {
-                    diskCache.fileSystem.write(editor.data) {
-                        write(bytes)
+        response.use { resp ->
+            if (!resp.isSuccessful) {
+                throw okio.IOException("HTTP ${resp.code}: ${resp.message}")
+            }
+
+            val body = resp.body
+            val mimeType = body.contentType()?.let { "${it.type}/${it.subtype}" }
+
+            if (options.diskCachePolicy.writeEnabled && diskCache != null) {
+                val editor = diskCache.openEditor(cacheKey)
+                if (editor != null) {
+                    var committed = false
+                    try {
+                        val written = diskCache.fileSystem.write(editor.data) {
+                            writeAll(body.source())
+                        }
+                        if (written > 0L) {
+                            val snapshot = editor.commitAndOpenSnapshot()
+                            if (snapshot != null) {
+                                committed = true
+                                return@withContext SourceFetchResult(
+                                    source = ImageSource(
+                                        file = snapshot.data,
+                                        fileSystem = diskCache.fileSystem,
+                                        diskCacheKey = cacheKey,
+                                        closeable = snapshot,
+                                    ),
+                                    mimeType = mimeType,
+                                    dataSource = DataSource.NETWORK,
+                                )
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        if (!committed) runCatching { editor.abort() }
+                        if (e is kotlinx.coroutines.CancellationException) throw e
                     }
-                    val snapshot = editor.commitAndOpenSnapshot()
-                    if (snapshot != null) {
-                        return@withContext SourceFetchResult(
-                            source = ImageSource(
-                                file = snapshot.data,
-                                fileSystem = diskCache.fileSystem,
-                                diskCacheKey = cacheKey,
-                                closeable = snapshot,
-                            ),
-                            mimeType = mimeType,
-                            dataSource = DataSource.NETWORK,
-                        )
-                    }
-                } catch (e: Throwable) {
-                    runCatching { editor.abort() }
+                    if (!committed) runCatching { editor.abort() }
                 }
             }
-        }
 
-        val buffer = Buffer().write(bytes)
-        SourceFetchResult(
-            source = ImageSource(source = buffer, fileSystem = FileSystem.SYSTEM),
-            mimeType = mimeType,
-            dataSource = DataSource.NETWORK,
-        )
+            val buffer = Buffer()
+            val source = body.source()
+            try {
+                source.readAll(buffer)
+            } finally {
+                runCatching { source.close() }
+            }
+            SourceFetchResult(
+                source = ImageSource(source = buffer, fileSystem = FileSystem.SYSTEM),
+                mimeType = mimeType,
+                dataSource = DataSource.NETWORK,
+            )
+        }
     }
 }

@@ -20,31 +20,34 @@ class StatsCollector(
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val lock = Any()
     private val sessions = HashMap<Long, Entry>()
 
-    @Synchronized
     fun onStateChanged(mangaId: Long, chapterId: Long, page: Int) {
-        if (!settings.isStatsEnabled) return
-        val now = System.currentTimeMillis()
-        val entry = sessions[mangaId]
-        if (entry == null) {
-            sessions[mangaId] = Entry(chapterId, page, StatsEntity(mangaId, now, 0L, 0))
-            return
+        synchronized(lock) {
+            if (!settings.isStatsEnabled) return
+            val now = System.currentTimeMillis()
+            val entry = sessions[mangaId]
+            if (entry == null) {
+                sessions[mangaId] = Entry(chapterId, page, StatsEntity(mangaId, now, 0L, 0))
+                return
+            }
+            val pagesDelta = if (entry.page != page || entry.chapterId != chapterId) 1 else 0
+            val newStats = StatsEntity(
+                mangaId = mangaId,
+                startedAt = entry.stats.startedAt,
+                duration = now - entry.stats.startedAt,
+                pages = entry.stats.pages + pagesDelta,
+            )
+            sessions[mangaId] = Entry(chapterId, page, newStats)
+            commit(newStats)
         }
-        val pagesDelta = if (entry.page != page || entry.chapterId != chapterId) 1 else 0
-        val newStats = StatsEntity(
-            mangaId = mangaId,
-            startedAt = entry.stats.startedAt,
-            duration = now - entry.stats.startedAt,
-            pages = entry.stats.pages + pagesDelta,
-        )
-        sessions[mangaId] = Entry(chapterId, page, newStats)
-        commit(newStats)
     }
 
-    @Synchronized
     fun onPause(mangaId: Long) {
-        sessions.remove(mangaId)
+        synchronized(lock) {
+            sessions.remove(mangaId)
+        }
     }
 
     private fun commit(entity: StatsEntity) {
