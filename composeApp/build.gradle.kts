@@ -251,7 +251,8 @@ kotlin {
             if (iosCiFastLink && buildType == org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType.RELEASE) {
                 freeCompilerArgs += listOf(
                     "-Xadd-light-debug=disable",
-                    "-Xdisable-phases=LTOBitcodeOptimization",
+                    "-Xllvm-module-passes=default<O1>",
+                    "-Xdisable-phases=BuildDFG,DevirtualizationAnalysis,PreCodegenInliner,DCEPhase,Devirtualization,EscapeAnalysis,RemoveRedundantCallsToStaticInitializersPhase,LTOBitcodeOptimization",
                 )
             }
         }
